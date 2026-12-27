@@ -37,6 +37,36 @@ static NSString *HVClean(NSString *s) {
             componentsJoinedByString:@""];
 }
 
+// رقم الموسم مكتوب في آخر اسم المسلسل مثل "بريكن باد2"، وبدون رقم يعني الموسم 1
+static NSString *HVBase(NSString *name, NSInteger *season) {
+    NSString *t = [name stringByReplacingOccurrencesOfString:@"\\s*\\(\\d+\\)\\s*$" withString:@""
+                                                     options:NSRegularExpressionSearch range:NSMakeRange(0, name.length)];
+    *season = 1;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^(.*\\D)\\s*?(\\d{1,2})\\s*$" options:0 error:NULL];
+    NSTextCheckingResult *m = [re firstMatchInString:t options:0 range:NSMakeRange(0, t.length)];
+    if (m) {
+        NSString *digits = [t substringWithRange:[m rangeAtIndex:2]];
+        NSInteger n = 0;
+        for (NSUInteger i = 0; i < digits.length; i++) {
+            unichar c = [digits characterAtIndex:i];
+            if (c >= '0' && c <= '9') n = n * 10 + (c - '0');
+            else if (c >= 0x0660 && c <= 0x0669) n = n * 10 + (c - 0x0660);
+            else if (c >= 0x06F0 && c <= 0x06F9) n = n * 10 + (c - 0x06F0);
+        }
+        if (n > 0) *season = n;
+        t = [t substringWithRange:[m rangeAtIndex:1]];
+    }
+    t = [t stringByReplacingOccurrencesOfString:@"\\s*(الموسم|(?i)season)\\s*$" withString:@""
+                                        options:NSRegularExpressionSearch range:NSMakeRange(0, t.length)];
+    return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+}
+
+static BOOL HVIsArabic(NSString *s) {
+    return [s rangeOfString:@"[\\x{0600}-\\x{06FF}]" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+static NSString *HVNameKey(NSString *base) { return [@"hv.name." stringByAppendingString:base]; }
+
 @interface HVManager : NSObject
 @property (nonatomic, weak) UIView *host;
 @property (nonatomic, weak) id player;
@@ -50,6 +80,8 @@ static NSString *HVClean(NSString *s) {
 @property (nonatomic, strong) NSDate *cardShownAt;
 @property (nonatomic) BOOL cardDismissed;
 @property (nonatomic, copy) NSString *showName, *nextLine, *posterURL;
+@property (nonatomic, strong) UIButton *nameButton;
+@property (nonatomic) BOOL needName, exactOutro, askedName;
 @end
 
 @implementation HVManager
@@ -86,9 +118,8 @@ static NSString *HVClean(NSString *s) {
     if (self.host != host) { [self removeViews]; self.host = host; }
 
     NSString *name = HVStr(HVGet(model, @"filmName"));
-    NSInteger season = (NSInteger)HVNum(HVGet(now, @"seriesNumber"));
-    if (season <= 0) season = (NSInteger)HVNum(HVGet(model, @"seriesNumber"));
-    if (season <= 0) season = 1;
+    NSInteger season = 1;
+    NSString *base = HVBase(name, &season);
     NSInteger episode = (NSInteger)index + 1;
     NSString *key = [NSString stringWithFormat:@"%@|%ld|%ld", name, (long)season, (long)episode];
 
@@ -98,7 +129,8 @@ static NSString *HVClean(NSString *s) {
         self.introStart = self.introEnd = self.outroStart = -1;
         self.cardDismissed = NO;
         [self removeViews];
-        [self fetch:name season:season episode:episode key:key];
+        self.needName = NO;
+        [self fetch:base season:season episode:episode key:key];
     }
 
     self.showName = name;
@@ -122,8 +154,12 @@ static NSString *HVClean(NSString *s) {
     if (inIntro) [self showSkip];
     else { [self.skipButton removeFromSuperview]; self.skipButton = nil; }
 
-    // عند بداية أسماء النهاية، وإن لم تكن مسجلة فقبل النهاية بـ 40 ثانية
-    double trigger = (self.outroStart > total * 0.5 && self.outroStart < total) ? self.outroStart : total - 40;
+    // عند بداية أسماء النهاية، وإن لم تكن مسجلة فقبل النهاية بـ 75 ثانية
+    self.exactOutro = self.outroStart > total * 0.5 && self.outroStart < total;
+    double trigger = self.exactOutro ? self.outroStart : total - 75;
+    // زر كتابة الاسم الإنجليزي أول 20 ثانية فقط
+    if (self.needName && [[NSDate date] timeIntervalSinceDate:self.changedAt] < 20) [self showNameButton:base];
+    else [self removeNameButton];
     if (hasNext && t >= trigger) {
         if (!self.cardDismissed) [self showCard];
     } else {
@@ -135,15 +171,16 @@ static NSString *HVClean(NSString *s) {
 
 #pragma mark - التوقيت
 
-- (void)fetch:(NSString *)name season:(NSInteger)season episode:(NSInteger)episode key:(NSString *)key {
+- (void)fetch:(NSString *)base season:(NSInteger)season episode:(NSInteger)episode key:(NSString *)key {
+    NSString *typed = [[NSUserDefaults standardUserDefaults] stringForKey:HVNameKey(base)];
+    NSString *name = typed.length ? typed : base;
     NSString *wanted = HVClean(name);
-    if (!wanted.length) return;
-    NSString *query = [name stringByReplacingOccurrencesOfString:@"(\\(\\d{4}\\))|((?i)\\bseason\\s*\\d+\\s*$)|(الموسم.*$)"
-                                                      withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, name.length)];
-    query = [query stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]];
+    if (!wanted.length || HVIsArabic(name)) { self.needName = YES; return; }
+    NSString *query = [name stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]];
     __weak HVManager *me = self;
     HVJSON([@"https://api.tvmaze.com/search/shows?q=" stringByAppendingString:query ?: @""], ^(id json) {
         if (![me.key isEqualToString:key]) return;
+        if (!json) { [me report:@"تعذر الاتصال بقاعدة التوقيت"]; return; }
         NSString *imdb = nil;
         for (id item in HVArr(json)) {
             NSDictionary *show = HVDict(HVDict(item)[@"show"]);
@@ -152,9 +189,74 @@ static NSString *HVClean(NSString *s) {
             imdb = HVStr(HVDict(show[@"externals"])[@"imdb"]);
             if (imdb.length) break;
         }
-        if (!imdb.length) return;
+        if (!imdb.length) {
+            me.needName = YES;
+            [me report:@"لم أجد المسلسل، تأكد من الاسم"];
+            return;
+        }
         [me fetchTimes:imdb season:season episode:episode key:key];
     });
+}
+
+- (void)report:(NSString *)text {
+    if (!self.askedName || !self.host) return;
+    self.askedName = NO;
+    CGFloat width = MIN(320, self.host.bounds.size.width - 32);
+    UILabel *l = [self label:text frame:CGRectMake((self.host.bounds.size.width - width) / 2, 60, width, 44)
+                        font:[UIFont boldSystemFontOfSize:15]];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    l.layer.cornerRadius = 10;
+    l.clipsToBounds = YES;
+    [self.host addSubview:l];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
+}
+
+#pragma mark - الاسم الإنجليزي (مرة واحدة لكل مسلسل)
+
+- (void)showNameButton:(NSString *)base {
+    if (self.nameButton) return;
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    [b setTitle:@"اكتب الاسم بالإنجليزي" forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
+    b.layer.cornerRadius = 10;
+    b.accessibilityIdentifier = base;
+    [b addTarget:self action:@selector(askName:) forControlEvents:UIControlEventTouchUpInside];
+    [self.host addSubview:b];
+    self.nameButton = b;
+}
+
+- (void)askName:(UIButton *)sender {
+    NSString *base = sender.accessibilityIdentifier;
+    UIViewController *top = self.host.window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (!top || !base.length) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:base
+        message:@"اكتب اسم المسلسل بالإنجليزي، مثل: Breaking Bad" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = [[NSUserDefaults standardUserDefaults] stringForKey:HVNameKey(base)];
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.keyboardType = UIKeyboardTypeASCIICapable;
+    }];
+    __weak HVManager *me = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"حفظ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = [weakAlert.textFields.firstObject.text
+                          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!text.length) return;
+        [[NSUserDefaults standardUserDefaults] setObject:text forKey:HVNameKey(base)];
+        me.askedName = YES;
+        me.key = nil; // إعادة طلب التوقيت
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)removeNameButton {
+    [self.nameButton removeFromSuperview];
+    self.nameButton = nil;
 }
 
 - (void)fetchTimes:(NSString *)imdb season:(NSInteger)season episode:(NSInteger)episode key:(NSString *)key {
@@ -169,7 +271,7 @@ static NSString *HVClean(NSString *s) {
             me.introEnd = HVNum(intro[@"end_ms"]) / 1000.0;
         }
         if (credits && HVNum(credits[@"start_ms"]) > 0) me.outroStart = HVNum(credits[@"start_ms"]) / 1000.0;
-        if (me.introEnd > 0 && me.outroStart > 0) return;
+        if (me.introEnd > 0 && me.outroStart > 0) { [me report:@"تم العثور على التوقيت ✅"]; return; }
         // قاعدة ثانية لما هو ناقص
         HVJSON([@"https://api.introdb.app/segments?" stringByAppendingString:args], ^(id other) {
             if (![me.key isEqualToString:key]) return;
@@ -180,6 +282,7 @@ static NSString *HVClean(NSString *s) {
                 me.introEnd = HVNum(i[@"end_sec"]);
             }
             if (me.outroStart <= 0 && o && HVNum(o[@"start_sec"]) > 0) me.outroStart = HVNum(o[@"start_sec"]);
+            [me report:(me.introEnd > 0 || me.outroStart > 0) ? @"تم العثور على التوقيت ✅" : @"لا يوجد توقيت مسجل لهذه الحلقة"];
         });
     });
 }
@@ -274,8 +377,12 @@ static NSString *HVClean(NSString *s) {
         [self.host addSubview:card];
         self.card = card;
         self.ring = ring;
+        ring.hidden = !self.exactOutro;
         self.cardShownAt = [NSDate date];
     }
+    // بدون توقيت دقيق لا ننتقل تلقائيًا حتى لا نقطع أحداث الحلقة
+    self.ring.hidden = !self.exactOutro;
+    if (!self.exactOutro) { self.cardShownAt = [NSDate date]; return; }
     // عدّ تنازلي 10 ثوانٍ ثم تشغيل الحلقة التالية، ويتوقف عند الإيقاف المؤقت
     id media = HVGet(self.player, @"currentPlayerManager");
     if (HVNum(HVGet(media, @"isPlaying")) == 0) {
@@ -318,6 +425,10 @@ static NSString *HVClean(NSString *s) {
         self.skipButton.frame = CGRectMake(right - 140, y, 140, 44);
         [self.host bringSubviewToFront:self.skipButton];
     }
+    if (self.nameButton) {
+        self.nameButton.frame = CGRectMake(MAX(safe.left, 24), bottom - 40, 190, 40);
+        [self.host bringSubviewToFront:self.nameButton];
+    }
 }
 
 - (void)removeCard {
@@ -327,6 +438,7 @@ static NSString *HVClean(NSString *s) {
 }
 
 - (void)removeViews {
+    [self removeNameButton];
     [self.skipButton removeFromSuperview];
     self.skipButton = nil;
     [self removeCard];
